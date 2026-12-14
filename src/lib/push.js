@@ -1,29 +1,9 @@
 import { log } from './log.js';
 import { inflight } from './github.js';
-import { upload as uploadBlob } from '@vercel/blob/client';
 
 /** Two phases: plan() reads the repo and decides; execute() writes one commit, as few requests as possible. */
 
 const hex = (h) => [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
-// GitHub's regular Git file limit is 100 MB (decimal), not 100 MiB.
-const LFS_THRESHOLD = 100_000_000;
-const LFS_MAX_SUPPORTED = 5 * 1024 * 1024 * 1024;
-const LFS_POINTER_VERSION = 'https://git-lfs.github.com/spec/v1';
-
-async function sha256(data) { return hex(await crypto.subtle.digest('SHA-256', data)); }
-function lfsPointer(oid, size) {
-  return new TextEncoder().encode(`${LFS_POINTER_VERSION}\noid sha256:${oid}\nsize ${size}\n`);
-}
-function attrPath(path) {
-  // Git attributes patterns use gitignore-like escaping. Escape metacharacters so
-  // each generated rule tracks exactly one path rather than a wildcard.
-  return path.replace(/[\\ #!\*?\[\]]/g, (c) => `\\${c}`);
-}
-function decodeGitContent(value) {
-  const binary = atob(String(value || '').replace(/\s/g, ''));
-  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
-}
 
 async function gitSha(data) {
   const head = new TextEncoder().encode(`blob ${data.length}\0`);
@@ -76,55 +56,17 @@ export async function plan(gh, repo, files, mode) {
   log(`plan: remote tree ${tree.tree.length} entries${tree.truncated ? ' (TRUNCATED)' : ''}, head ${ref.object.sha.slice(0, 7)}`);
   const remote = new Map(tree.tree.filter((t) => t.type === 'blob').map((t) => [t.path, t]));
 
-  // Files over GitHub's 100 MB regular Git file limit are represented in Git
-  // by standard LFS pointers; their binary payloads are uploaded separately.
-  const working = new Map(files);
-  const lfsCandidates = [];
-  for (const [path, data] of working) {
-    if (!(data instanceof Uint8Array)) throw new Error(`Invalid file data for ${path}.`);
-    if (data.byteLength > LFS_THRESHOLD) {
-      if (data.byteLength > LFS_MAX_SUPPORTED) {
-        throw new Error(`“${path}” is ${(data.byteLength / 1024 ** 3).toFixed(2)} GiB. GitHub LFS supports files up to 5 GiB; this file exceeds the maximum.`);
-      }
-      const oid = await sha256(data);
-      lfsCandidates.push({ path, data, oid, size: data.byteLength });
-      working.set(path, lfsPointer(oid, data.byteLength));
-    }
-  }
-
-  // Ensure normal Git clients know which exact paths are LFS-managed.
-  if (lfsCandidates.length) {
-    let attrs = working.get('.gitattributes');
-    if (!attrs && remote.has('.gitattributes')) {
-      try {
-        const existing = await gh.get(`${base}/contents/.gitattributes?ref=${encodeURIComponent(branch)}`);
-        if (existing.encoding !== 'base64' || !existing.content) throw new Error('GitHub did not return the file as base64 text.');
-        attrs = new TextEncoder().encode(decodeGitContent(existing.content));
-      } catch (e) { throw new Error(`Could not safely read the existing .gitattributes before adding Git LFS rules: ${e.message}`); }
-    }
-    const text = attrs ? new TextDecoder().decode(attrs) : '';
-    const rules = lfsCandidates.map(({ path }) => `${attrPath(path)} filter=lfs diff=lfs merge=lfs -text`);
-    const existingLines = new Set(text.split(/\r?\n/));
-    const additions = rules.filter((line) => !existingLines.has(line));
-    if (additions.length) working.set('.gitattributes', new TextEncoder().encode(`${text}${text && !text.endsWith('\n') ? '\n' : ''}${additions.join('\n')}\n`));
-  }
-
-  const entries = [...working];
-  const shas = await Promise.all(entries.map(([, data]) => gitSha(data)));
-  const upload = [], keep = [], lfsUpload = [];
+  const entries = [...files];
+  const shas = await Promise.all(entries.map(([, data]) => gitSha(data)));   // hash everything at once
+  const upload = [], keep = [];
   entries.forEach(([path, data], i) => {
     const r = remote.get(path);
     if (r?.sha === shas[i]) keep.push({ path, sha: shas[i], mode: r.mode });
     else upload.push({ path, data, sha: shas[i], mode: r?.mode || '100644' });
   });
-  for (const f of lfsCandidates) {
-    const pointer = lfsPointer(f.oid, f.size);
-    const pointerSha = await gitSha(pointer);
-    if (remote.get(f.path)?.sha !== pointerSha) lfsUpload.push(f);
-  }
-  log(`plan: ${upload.length} Git entries to upload, ${keep.length} unchanged, ${lfsCandidates.length} file(s) detected for Git LFS (${lfsUpload.length} new/changed LFS object(s))`);
-  const deletions = mode === 'replace' ? [...remote.keys()].filter((p) => !working.has(p)).sort() : [];
-  return { base, branch, head: ref.object.sha, treeSha: tree.sha, mode, upload, keep, deletions, lfsUpload, repoFullName: repo.full_name,
+  log(`plan: ${upload.length} to upload, ${keep.length} unchanged`);
+  const deletions = mode === 'replace' ? [...remote.keys()].filter((p) => !files.has(p)).sort() : [];
+  return { base, branch, head: ref.object.sha, treeSha: tree.sha, mode, upload, keep, deletions,
            changes: upload.length + deletions.length };
 }
 
@@ -136,61 +78,6 @@ const CONCURRENCY = 16;         // fallback path: small blobs in parallel
 
 const GQL = `mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid tree { oid } } } }`;
-
-/**
- * Uploads an LFS payload through private Vercel Blob, then asks the Vercel
- * server function to stream it to GitHub's signed storage URL. The browser
- * never contacts GitHub's LFS storage host, avoiding storage CORS failures.
- */
-async function uploadLfsObject(gh, repoFullName, branch, _username, file) {
-  const [owner, repo] = repoFullName.split('/');
-  if (!owner || !repo) throw new Error(`Invalid repository name for Git LFS: ${repoFullName}`);
-
-  const clientPayload = JSON.stringify({
-    githubToken: gh.token,
-    repoFullName,
-    oid: file.oid,
-    size: file.size,
-  });
-
-  let blob;
-  try {
-    blob = await uploadBlob(
-      `kiln-lfs/${owner}/${repo}/${file.oid}`,
-      new Blob([file.data], { type: 'application/octet-stream' }),
-      {
-        access: 'private',
-        handleUploadUrl: '/api/lfs-blob',
-        clientPayload,
-        multipart: true,
-        onUploadProgress: ({ percentage }) => {
-          log(`Git LFS staging: ${file.path} ${Math.round(percentage)}%`);
-        },
-      },
-    );
-  } catch (e) {
-    throw new Error(`Could not stage “${file.path}” in private Vercel Blob. Create a private Blob store in this Vercel project and redeploy. ${e.message}`);
-  }
-
-  try {
-    const response = await fetch('/api/lfs-transfer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        githubToken: gh.token,
-        repoFullName,
-        branch,
-        pathname: blob.pathname,
-        oid: file.oid,
-        size: file.size,
-      }),
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || `Vercel LFS transfer failed (${response.status}).`);
-  } catch (e) {
-    throw new Error(`Could not transfer “${file.path}” from Vercel Blob to GitHub LFS. ${e.message}`);
-  }
-}
 
 export async function execute(gh, p, message, onProgress) {
   const total = p.upload.length;
@@ -205,13 +92,6 @@ export async function execute(gh, p, message, onProgress) {
   try { return await run(); } finally { clearInterval(watchdog); log(`execute finished after ${Math.round(performance.now() - t0)}ms`); }
 
   async function run() {
-    if (p.lfsUpload?.length) {
-      log(`Git LFS: uploading ${p.lfsUpload.length} large object(s) before committing pointers`);
-      await pool(p.lfsUpload, 2, async (file) => {
-        await uploadLfsObject(gh, p.repoFullName, p.branch, null, file);
-        log(`Git LFS: uploaded ${file.path} (${(file.size / 1024 ** 2).toFixed(1)} MiB, sha256 ${file.oid.slice(0, 12)}…)`);
-      });
-    }
     const isBig = (f) => f.data.length > BIG || f.mode !== '100644';
     const big = p.upload.filter(isBig).sort((a, b) => b.data.length - a.data.length);   // biggest first
     const small = p.upload.filter((f) => !isBig(f));
