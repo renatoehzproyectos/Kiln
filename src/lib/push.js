@@ -4,7 +4,8 @@ import { inflight } from './github.js';
 /** Two phases: plan() reads the repo and decides; execute() writes one commit, as few requests as possible. */
 
 const hex = (h) => [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
-const LFS_THRESHOLD = 100 * 1024 * 1024;
+// GitHub's regular Git file limit is 100 MB (decimal), not 100 MiB.
+const LFS_THRESHOLD = 100_000_000;
 const LFS_MAX_SUPPORTED = 5 * 1024 * 1024 * 1024;
 const LFS_POINTER_VERSION = 'https://git-lfs.github.com/spec/v1';
 

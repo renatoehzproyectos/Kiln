@@ -15,7 +15,7 @@ GitHub's Git Data API as a single commit. Your token never touches a server.
 3. Choose **Update** (add/overwrite) or **Replace** (mirror the zip, with a delete confirmation).
 4. Push.
 
-Unchanged files are detected by git blob hash and skipped. Files larger than 100 MiB are uploaded automatically through Git LFS; Kiln commits the standard LFS pointer and adds exact-path `.gitattributes` rules.
+Unchanged files are detected by git blob hash and skipped. Files larger than 100 MB (100,000,000 bytes; decimal) are uploaded automatically through Git LFS; Kiln commits the standard LFS pointer and adds exact-path `.gitattributes` rules.
 
 ## Develop
 ```bash
@@ -40,7 +40,7 @@ src/lib/push.js     plan (diff) and execute (blobs, tree, commit, ref)
 src/styles/         theme tokens, app styles
 ```
 
-Limits: empty repos (no commits) aren't supported. Files larger than 100 MiB are stored with Git LFS rather than as regular Git blobs. GitHub LFS per-file limits depend on plan (2 GB Free/Pro, 4 GB Team, 5 GB Enterprise Cloud), and LFS storage/bandwidth quotas or billing may apply. Files over the applicable plan limit are rejected by GitHub. Clones/downloads need Git LFS support to retrieve the original large-file contents; the repository itself contains small pointer files.
+Limits: empty repos (no commits) aren't supported. Files larger than 100 MB (100,000,000 bytes; decimal) are stored with Git LFS rather than as regular Git blobs. GitHub LFS per-file limits depend on plan (2 GB Free/Pro, 4 GB Team, 5 GB Enterprise Cloud), and LFS storage/bandwidth quotas or billing may apply. Files over the applicable plan limit are rejected by GitHub. Clones/downloads need Git LFS support to retrieve the original large-file contents; the repository itself contains small pointer files.
 
 ## Deploy to Vercel
 Add a Vercel token in Settings, pick a repo, press **Deploy to Vercel**, review the settings, deploy. The Vercel GitHub app must be installed for the repo's owner. `api/vercel.js` only runs on Vercel (or `vercel dev`).
