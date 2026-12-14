@@ -4,9 +4,9 @@ Fire a zip into a GitHub repo. Pick a zip, pick a repo, push.
 
 Open **Settings** to add, change or remove your GitHub token (saved in localStorage).
 
-Deploys use the Vercel API through the small `api/vercel.js` function (the Vercel API blocks browser calls); your Vercel token is forwarded per request and never stored server-side. Git LFS negotiation and verification use `api/github-lfs.js` to avoid browser CORS restrictions on GitHub's LFS control endpoint.
+Deploys use the Vercel API through the small `api/vercel.js` function (the Vercel API blocks browser calls); your Vercel token is forwarded per request and never stored server-side.
 
-The zip is unpacked locally in the browser and committed through GitHub's Git Data API. For Git LFS only, Kiln sends the GitHub token to its same-origin Vercel function to negotiate the small LFS batch/verification requests; the function does not store or log the token. Large file bytes are uploaded directly from the browser to the signed storage URL returned by GitHub, avoiding Vercel's function body-size limit.
+Pushing unpacks the zip locally and commits through GitHub's Git Data API. Regular files stay in the browser. Files larger than 100 MB are staged temporarily in a **private Vercel Blob store**; a Vercel Function streams each object to GitHub LFS so the browser never contacts GitHub's signed LFS storage host. For this LFS flow, your GitHub token is sent over HTTPS to your own Kiln Vercel functions for authorization and transfer, and is never logged or stored.
 
 ## Flow
 1. Drop a `.zip` (the root folder is auto-detected; change it if needed).
@@ -23,7 +23,7 @@ npm run dev
 ```
 
 ## Deploy
-Import the repo on Vercel. Vite is auto-detected, no env vars needed.
+Import the repo on Vercel. Vite is auto-detected. To enable large-file Git LFS uploads, open **Storage → Create Database → Blob**, create a **Private** Blob store, and connect it to this Vercel project for Production and Preview. Deploy again so the `BLOB_READ_WRITE_TOKEN` is available to Functions. Ordinary (non-LFS) pushes do not require Blob.
 
 ## Token
 Create a fine-grained token at github.com/settings/personal-access-tokens/new
@@ -35,8 +35,10 @@ index.html          markup
 src/main.js         UI wiring
 src/lib/github.js   API client + repo list
 src/lib/zip.js      unzip, root detection
-src/lib/push.js     plan (diff), Git LFS upload, and execute (blobs, tree, commit, ref)
-api/github-lfs.js   same-origin proxy for Git LFS batch negotiation and verification
+src/lib/push.js     plan (diff) and execute (blobs, tree, commit, ref)
+api/lfs-blob.js     authorizes private multipart Blob staging uploads
+api/lfs-transfer.js streams staged objects from private Blob to GitHub LFS
+lib/github-auth.js validates GitHub token and repository push access
 src/styles/         theme tokens, app styles
 ```
 

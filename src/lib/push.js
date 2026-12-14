@@ -1,5 +1,6 @@
 import { log } from './log.js';
 import { inflight } from './github.js';
+import { upload as uploadBlob } from '@vercel/blob/client';
 
 /** Two phases: plan() reads the repo and decides; execute() writes one commit, as few requests as possible. */
 
@@ -75,7 +76,7 @@ export async function plan(gh, repo, files, mode) {
   log(`plan: remote tree ${tree.tree.length} entries${tree.truncated ? ' (TRUNCATED)' : ''}, head ${ref.object.sha.slice(0, 7)}`);
   const remote = new Map(tree.tree.filter((t) => t.type === 'blob').map((t) => [t.path, t]));
 
-  // Files over GitHub's hard 100 MiB Git-object limit are represented in Git
+  // Files over GitHub's 100 MB regular Git file limit are represented in Git
   // by standard LFS pointers; their binary payloads are uploaded separately.
   const working = new Map(files);
   const lfsCandidates = [];
@@ -136,58 +137,61 @@ const CONCURRENCY = 16;         // fallback path: small blobs in parallel
 const GQL = `mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid tree { oid } } } }`;
 
-/** Negotiate Git LFS through Kiln's same-origin Vercel function, then stream
- * the large bytes directly to GitHub's signed storage URL (never through Vercel). */
-async function lfsControl(token, payload) {
-  let response;
-  try {
-    response = await fetch('/api/github-lfs', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-GitHub-Token': token },
-      body: JSON.stringify(payload),
-    });
-  } catch (e) {
-    throw new Error(`Could not reach Kiln's Git LFS proxy. Check that the latest Kiln version is deployed on Vercel and that your connection is working. ${e.message}`);
-  }
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(`Git LFS ${payload.operation} failed (${response.status}): ${result.error || response.statusText}`);
-  return result;
-}
-
-async function uploadLfsObject(gh, repoFullName, branch, username, file) {
+/**
+ * Uploads an LFS payload through private Vercel Blob, then asks the Vercel
+ * server function to stream it to GitHub's signed storage URL. The browser
+ * never contacts GitHub's LFS storage host, avoiding storage CORS failures.
+ */
+async function uploadLfsObject(gh, repoFullName, branch, _username, file) {
   const [owner, repo] = repoFullName.split('/');
   if (!owner || !repo) throw new Error(`Invalid repository name for Git LFS: ${repoFullName}`);
 
-  const negotiated = await lfsControl(gh.token, {
-    operation: 'batch', owner, repo, branch, username, oid: file.oid, size: file.size,
+  const clientPayload = JSON.stringify({
+    githubToken: gh.token,
+    repoFullName,
+    oid: file.oid,
+    size: file.size,
   });
-  const object = negotiated.object;
-  if (!object || object.oid !== file.oid || object.size !== file.size) {
-    throw new Error(`Git LFS returned an invalid upload response for “${file.path}”.`);
-  }
-  if (!object.upload) return; // GitHub already has this content-addressed object.
 
-  const action = object.upload;
-  let put;
+  let blob;
   try {
-    put = await fetch(action.href, {
-      method: 'PUT', headers: action.header || {}, body: new Blob([file.data]),
-    });
+    blob = await uploadBlob(
+      `kiln-lfs/${owner}/${repo}/${file.oid}`,
+      new Blob([file.data], { type: 'application/octet-stream' }),
+      {
+        access: 'private',
+        handleUploadUrl: '/api/lfs-blob',
+        clientPayload,
+        multipart: true,
+        onUploadProgress: ({ percentage }) => {
+          log(`Git LFS staging: ${file.path} ${Math.round(percentage)}%`);
+        },
+      },
+    );
   } catch (e) {
-    throw new Error(`GitHub accepted the Git LFS negotiation, but the browser could not transfer “${file.path}” to its signed storage URL. This may be a storage CORS or network restriction. ${e.message}`);
-  }
-  if (!put.ok) {
-    const detail = await put.text().catch(() => '');
-    throw new Error(`Git LFS upload failed for “${file.path}” (${put.status}). ${detail.slice(0, 400) || put.statusText}`);
+    throw new Error(`Could not stage “${file.path}” in private Vercel Blob. Create a private Blob store in this Vercel project and redeploy. ${e.message}`);
   }
 
-  if (object.verify) {
-    await lfsControl(gh.token, {
-      operation: 'verify', href: object.verify.href, oid: file.oid,
-      size: file.size, headers: object.verify.header || {},
+  try {
+    const response = await fetch('/api/lfs-transfer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        githubToken: gh.token,
+        repoFullName,
+        branch,
+        pathname: blob.pathname,
+        oid: file.oid,
+        size: file.size,
+      }),
     });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `Vercel LFS transfer failed (${response.status}).`);
+  } catch (e) {
+    throw new Error(`Could not transfer “${file.path}” from Vercel Blob to GitHub LFS. ${e.message}`);
   }
 }
+
 export async function execute(gh, p, message, onProgress) {
   const total = p.upload.length;
   let done = 0;
@@ -203,10 +207,8 @@ export async function execute(gh, p, message, onProgress) {
   async function run() {
     if (p.lfsUpload?.length) {
       log(`Git LFS: uploading ${p.lfsUpload.length} large object(s) before committing pointers`);
-      const account = await gh.get('/user');
-      if (!account?.login) throw new Error('GitHub did not return the authenticated account name required for Git LFS.');
       await pool(p.lfsUpload, 2, async (file) => {
-        await uploadLfsObject(gh, p.repoFullName, p.branch, account.login, file);
+        await uploadLfsObject(gh, p.repoFullName, p.branch, null, file);
         log(`Git LFS: uploaded ${file.path} (${(file.size / 1024 ** 2).toFixed(1)} MiB, sha256 ${file.oid.slice(0, 12)}…)`);
       });
     }
