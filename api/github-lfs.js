@@ -64,16 +64,17 @@ export default async function handler(req, res) {
         return json(res, 502, { error: 'GitHub returned an invalid LFS upload action.' });
       }
       if (verify) {
-        // Parse rather than regex-match: valid HTTPS URLs may explicitly include :443.
-        // Keep verification pinned to GitHub's own LFS API to prevent SSRF.
+        // GitHub's verify action uses lfs.github.com/{owner}/{repo}/objects/{oid}/verify,
+        // not the repository's /info/lfs/ route used by the Batch API.
         let verifyUrl;
         try { verifyUrl = new URL(verify.href); } catch {
           return json(res, 502, { error: 'GitHub returned an invalid LFS verification URL.' });
         }
-        if (verifyUrl.protocol !== 'https:' || !['github.com', 'lfs.github.com'].includes(verifyUrl.hostname.toLowerCase()) ||
+        const expectedPath = `/${owner}/${repo}/objects/${oid}/verify`;
+        if (verifyUrl.protocol !== 'https:' || verifyUrl.hostname.toLowerCase() !== 'lfs.github.com' ||
             (verifyUrl.port && verifyUrl.port !== '443') || verifyUrl.username || verifyUrl.password ||
-            !verifyUrl.pathname.includes('/info/lfs/')) {
-          return json(res, 502, { error: `GitHub returned an unsupported LFS verification endpoint (host: ${verifyUrl.hostname || 'unknown'}).` });
+            verifyUrl.pathname.replace(/\/$/, '') !== expectedPath || verifyUrl.search || verifyUrl.hash) {
+          return json(res, 502, { error: `GitHub returned an unsupported LFS verification endpoint (host: ${verifyUrl.hostname || 'unknown'}, path: ${verifyUrl.pathname || '/'}).` });
         }
       }
       return json(res, 200, { object: { oid: object.oid, size: object.size, upload: upload || null, verify: verify || null } });
@@ -83,8 +84,16 @@ export default async function handler(req, res) {
       const { href, oid, size, headers = {} } = body;
       let target;
       try { target = new URL(href); } catch { return json(res, 400, { error: 'Invalid LFS verification URL.' }); }
-      if (target.protocol !== 'https:' || !['github.com', 'lfs.github.com'].includes(target.hostname.toLowerCase()) || !target.pathname.includes('/info/lfs/')) {
-        return json(res, 400, { error: 'Unsupported LFS verification URL.' });
+      // GitHub's verify action path is /{owner}/{repo}/objects/{oid}/verify.
+      // Do not require /info/lfs/: that path belongs to the Batch endpoint.
+      const githubVerifyPath = /^\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}\/objects\/[a-f0-9]{64}\/verify\/?$/i;
+      if (target.protocol !== 'https:' || target.hostname.toLowerCase() !== 'lfs.github.com' ||
+          (target.port && target.port !== '443') || target.username || target.password ||
+          !githubVerifyPath.test(target.pathname) || target.search || target.hash) {
+        return json(res, 400, { error: `Unsupported LFS verification URL (host: ${target.hostname || 'unknown'}, path: ${target.pathname || '/'}).` });
+      }
+      if (target.pathname.toLowerCase().split('/').at(-2) !== String(oid || '').toLowerCase()) {
+        return json(res, 400, { error: 'LFS verification URL does not match the requested object ID.' });
       }
       if (!/^[a-f0-9]{64}$/i.test(oid || '') || !Number.isSafeInteger(size) || size <= 0 ||
           !headers || typeof headers !== 'object' || Array.isArray(headers)) {
