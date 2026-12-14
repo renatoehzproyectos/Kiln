@@ -136,53 +136,58 @@ const CONCURRENCY = 16;         // fallback path: small blobs in parallel
 const GQL = `mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid tree { oid } } } }`;
 
-/** Upload one LFS object using GitHub's standard Batch + Basic transfer API. */
+/** Negotiate Git LFS through Kiln's same-origin Vercel function, then stream
+ * the large bytes directly to GitHub's signed storage URL (never through Vercel). */
+async function lfsControl(token, payload) {
+  let response;
+  try {
+    response = await fetch('/api/github-lfs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-GitHub-Token': token },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    throw new Error(`Could not reach Kiln's Git LFS proxy. Check that the latest Kiln version is deployed on Vercel and that your connection is working. ${e.message}`);
+  }
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`Git LFS ${payload.operation} failed (${response.status}): ${result.error || response.statusText}`);
+  return result;
+}
+
 async function uploadLfsObject(gh, repoFullName, branch, username, file) {
   const [owner, repo] = repoFullName.split('/');
   if (!owner || !repo) throw new Error(`Invalid repository name for Git LFS: ${repoFullName}`);
-  const endpoint = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git/info/lfs/objects/batch`;
-  const credentials = btoa(`${username}:${gh.token}`);
-  const headers = {
-    Accept: 'application/vnd.git-lfs+json',
-    'Content-Type': 'application/vnd.git-lfs+json',
-    Authorization: `Basic ${credentials}`,
-  };
-  let batch;
+
+  const negotiated = await lfsControl(gh.token, {
+    operation: 'batch', owner, repo, branch, username, oid: file.oid, size: file.size,
+  });
+  const object = negotiated.object;
+  if (!object || object.oid !== file.oid || object.size !== file.size) {
+    throw new Error(`Git LFS returned an invalid upload response for “${file.path}”.`);
+  }
+  if (!object.upload) return; // GitHub already has this content-addressed object.
+
+  const action = object.upload;
+  let put;
   try {
-    batch = await fetch(endpoint, {
-      method: 'POST', headers,
-      body: JSON.stringify({ operation: 'upload', transfers: ['basic'], hash_algo: 'sha256',
-        ref: { name: `refs/heads/${branch}` }, objects: [{ oid: file.oid, size: file.size }] }),
+    put = await fetch(action.href, {
+      method: 'PUT', headers: action.header || {}, body: new Blob([file.data]),
     });
   } catch (e) {
-    throw new Error(`Could not reach GitHub's Git LFS endpoint for “${file.path}”. The browser may have blocked the cross-origin request (CORS), or the network disconnected. ${e.message}`);
+    throw new Error(`GitHub accepted the Git LFS negotiation, but the browser could not transfer “${file.path}” to its signed storage URL. This may be a storage CORS or network restriction. ${e.message}`);
   }
-  if (!batch.ok) {
-    const detail = await batch.text().catch(() => '');
-    throw new Error(`Git LFS negotiation failed (${batch.status}). ${detail.slice(0, 500) || batch.statusText}. Check token Contents: read/write and whether this repository supports Git LFS.`);
-  }
-  const response = await batch.json();
-  const object = response.objects?.[0];
-  if (!object) throw new Error(`Git LFS returned no upload result for “${file.path}”.`);
-  if (object.error) throw new Error(`Git LFS rejected “${file.path}” (${object.error.code || 'error'}): ${object.error.message || 'unknown error'}`);
-  if (!object.actions?.upload) return; // GitHub already has this content-addressed object.
-  const action = object.actions.upload;
-  let put;
-  try { put = await fetch(action.href, { method: 'PUT', headers: action.header || {}, body: new Blob([file.data]) }); }
-  catch (e) { throw new Error(`Could not transfer “${file.path}” to Git LFS storage. Check the connection and retry. ${e.message}`); }
   if (!put.ok) {
     const detail = await put.text().catch(() => '');
     throw new Error(`Git LFS upload failed for “${file.path}” (${put.status}). ${detail.slice(0, 400) || put.statusText}`);
   }
-  if (object.actions.verify) {
-    const verify = object.actions.verify;
-    const checked = await fetch(verify.href, { method: 'POST',
-      headers: { Accept: 'application/vnd.git-lfs+json', 'Content-Type': 'application/vnd.git-lfs+json', ...(verify.header || {}) },
-      body: JSON.stringify({ oid: file.oid, size: file.size }) });
-    if (!checked.ok) throw new Error(`Git LFS verification failed for “${file.path}” (${checked.status}).`);
+
+  if (object.verify) {
+    await lfsControl(gh.token, {
+      operation: 'verify', href: object.verify.href, oid: file.oid,
+      size: file.size, headers: object.verify.header || {},
+    });
   }
 }
-
 export async function execute(gh, p, message, onProgress) {
   const total = p.upload.length;
   let done = 0;

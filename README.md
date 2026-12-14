@@ -4,10 +4,9 @@ Fire a zip into a GitHub repo. Pick a zip, pick a repo, push.
 
 Open **Settings** to add, change or remove your GitHub token (saved in localStorage).
 
-Deploys use the Vercel API through the small `api/vercel.js` function (the Vercel API blocks browser calls); your Vercel token is forwarded per request and never stored server-side.
+Deploys use the Vercel API through the small `api/vercel.js` function (the Vercel API blocks browser calls); your Vercel token is forwarded per request and never stored server-side. Git LFS negotiation and verification use `api/github-lfs.js` to avoid browser CORS restrictions on GitHub's LFS control endpoint.
 
-Pushing runs entirely in the browser: the zip is unpacked locally and committed through
-GitHub's Git Data API as a single commit. Your token never touches a server.
+The zip is unpacked locally in the browser and committed through GitHub's Git Data API. For Git LFS only, Kiln sends the GitHub token to its same-origin Vercel function to negotiate the small LFS batch/verification requests; the function does not store or log the token. Large file bytes are uploaded directly from the browser to the signed storage URL returned by GitHub, avoiding Vercel's function body-size limit.
 
 ## Flow
 1. Drop a `.zip` (the root folder is auto-detected; change it if needed).
@@ -36,7 +35,8 @@ index.html          markup
 src/main.js         UI wiring
 src/lib/github.js   API client + repo list
 src/lib/zip.js      unzip, root detection
-src/lib/push.js     plan (diff) and execute (blobs, tree, commit, ref)
+src/lib/push.js     plan (diff), Git LFS upload, and execute (blobs, tree, commit, ref)
+api/github-lfs.js   same-origin proxy for Git LFS batch negotiation and verification
 src/styles/         theme tokens, app styles
 ```
 
