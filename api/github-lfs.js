@@ -70,7 +70,7 @@ export default async function handler(req, res) {
         try { verifyUrl = new URL(verify.href); } catch {
           return json(res, 502, { error: 'GitHub returned an invalid LFS verification URL.' });
         }
-        if (verifyUrl.protocol !== 'https:' || verifyUrl.hostname.toLowerCase() !== 'github.com' ||
+        if (verifyUrl.protocol !== 'https:' || !['github.com', 'lfs.github.com'].includes(verifyUrl.hostname.toLowerCase()) ||
             (verifyUrl.port && verifyUrl.port !== '443') || verifyUrl.username || verifyUrl.password ||
             !verifyUrl.pathname.includes('/info/lfs/')) {
           return json(res, 502, { error: `GitHub returned an unsupported LFS verification endpoint (host: ${verifyUrl.hostname || 'unknown'}).` });
@@ -83,7 +83,7 @@ export default async function handler(req, res) {
       const { href, oid, size, headers = {} } = body;
       let target;
       try { target = new URL(href); } catch { return json(res, 400, { error: 'Invalid LFS verification URL.' }); }
-      if (target.protocol !== 'https:' || target.hostname !== 'github.com' || !target.pathname.includes('/info/lfs/')) {
+      if (target.protocol !== 'https:' || !['github.com', 'lfs.github.com'].includes(target.hostname.toLowerCase()) || !target.pathname.includes('/info/lfs/')) {
         return json(res, 400, { error: 'Unsupported LFS verification URL.' });
       }
       if (!/^[a-f0-9]{64}$/i.test(oid || '') || !Number.isSafeInteger(size) || size <= 0 ||
