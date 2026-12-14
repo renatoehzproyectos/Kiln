@@ -63,8 +63,18 @@ export default async function handler(req, res) {
       if (upload && (!upload.href || !/^https:\/\//i.test(upload.href) || (upload.header != null && (typeof upload.header !== 'object' || Array.isArray(upload.header))))) {
         return json(res, 502, { error: 'GitHub returned an invalid LFS upload action.' });
       }
-      if (verify && (!verify.href || !/^https:\/\/github\.com\//i.test(verify.href))) {
-        return json(res, 502, { error: 'GitHub returned an unsupported LFS verification endpoint.' });
+      if (verify) {
+        // Parse rather than regex-match: valid HTTPS URLs may explicitly include :443.
+        // Keep verification pinned to GitHub's own LFS API to prevent SSRF.
+        let verifyUrl;
+        try { verifyUrl = new URL(verify.href); } catch {
+          return json(res, 502, { error: 'GitHub returned an invalid LFS verification URL.' });
+        }
+        if (verifyUrl.protocol !== 'https:' || verifyUrl.hostname.toLowerCase() !== 'github.com' ||
+            (verifyUrl.port && verifyUrl.port !== '443') || verifyUrl.username || verifyUrl.password ||
+            !verifyUrl.pathname.includes('/info/lfs/')) {
+          return json(res, 502, { error: `GitHub returned an unsupported LFS verification endpoint (host: ${verifyUrl.hostname || 'unknown'}).` });
+        }
       }
       return json(res, 200, { object: { oid: object.oid, size: object.size, upload: upload || null, verify: verify || null } });
     }
