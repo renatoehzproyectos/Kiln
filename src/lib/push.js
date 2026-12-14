@@ -4,6 +4,24 @@ import { inflight } from './github.js';
 /** Two phases: plan() reads the repo and decides; execute() writes one commit, as few requests as possible. */
 
 const hex = (h) => [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const LFS_THRESHOLD = 100 * 1024 * 1024;
+const LFS_MAX_SUPPORTED = 5 * 1024 * 1024 * 1024;
+const LFS_POINTER_VERSION = 'https://git-lfs.github.com/spec/v1';
+
+async function sha256(data) { return hex(await crypto.subtle.digest('SHA-256', data)); }
+function lfsPointer(oid, size) {
+  return new TextEncoder().encode(`${LFS_POINTER_VERSION}\noid sha256:${oid}\nsize ${size}\n`);
+}
+function attrPath(path) {
+  // Git attributes patterns use gitignore-like escaping. Escape metacharacters so
+  // each generated rule tracks exactly one path rather than a wildcard.
+  return path.replace(/[\\ #!\*?\[\]]/g, (c) => `\\${c}`);
+}
+function decodeGitContent(value) {
+  const binary = atob(String(value || '').replace(/\s/g, ''));
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
 
 async function gitSha(data) {
   const head = new TextEncoder().encode(`blob ${data.length}\0`);
@@ -56,17 +74,55 @@ export async function plan(gh, repo, files, mode) {
   log(`plan: remote tree ${tree.tree.length} entries${tree.truncated ? ' (TRUNCATED)' : ''}, head ${ref.object.sha.slice(0, 7)}`);
   const remote = new Map(tree.tree.filter((t) => t.type === 'blob').map((t) => [t.path, t]));
 
-  const entries = [...files];
-  const shas = await Promise.all(entries.map(([, data]) => gitSha(data)));   // hash everything at once
-  const upload = [], keep = [];
+  // Files over GitHub's hard 100 MiB Git-object limit are represented in Git
+  // by standard LFS pointers; their binary payloads are uploaded separately.
+  const working = new Map(files);
+  const lfsCandidates = [];
+  for (const [path, data] of working) {
+    if (!(data instanceof Uint8Array)) throw new Error(`Invalid file data for ${path}.`);
+    if (data.byteLength > LFS_THRESHOLD) {
+      if (data.byteLength > LFS_MAX_SUPPORTED) {
+        throw new Error(`“${path}” is ${(data.byteLength / 1024 ** 3).toFixed(2)} GiB. GitHub LFS supports files up to 5 GiB; this file exceeds the maximum.`);
+      }
+      const oid = await sha256(data);
+      lfsCandidates.push({ path, data, oid, size: data.byteLength });
+      working.set(path, lfsPointer(oid, data.byteLength));
+    }
+  }
+
+  // Ensure normal Git clients know which exact paths are LFS-managed.
+  if (lfsCandidates.length) {
+    let attrs = working.get('.gitattributes');
+    if (!attrs && remote.has('.gitattributes')) {
+      try {
+        const existing = await gh.get(`${base}/contents/.gitattributes?ref=${encodeURIComponent(branch)}`);
+        if (existing.encoding !== 'base64' || !existing.content) throw new Error('GitHub did not return the file as base64 text.');
+        attrs = new TextEncoder().encode(decodeGitContent(existing.content));
+      } catch (e) { throw new Error(`Could not safely read the existing .gitattributes before adding Git LFS rules: ${e.message}`); }
+    }
+    const text = attrs ? new TextDecoder().decode(attrs) : '';
+    const rules = lfsCandidates.map(({ path }) => `${attrPath(path)} filter=lfs diff=lfs merge=lfs -text`);
+    const existingLines = new Set(text.split(/\r?\n/));
+    const additions = rules.filter((line) => !existingLines.has(line));
+    if (additions.length) working.set('.gitattributes', new TextEncoder().encode(`${text}${text && !text.endsWith('\n') ? '\n' : ''}${additions.join('\n')}\n`));
+  }
+
+  const entries = [...working];
+  const shas = await Promise.all(entries.map(([, data]) => gitSha(data)));
+  const upload = [], keep = [], lfsUpload = [];
   entries.forEach(([path, data], i) => {
     const r = remote.get(path);
     if (r?.sha === shas[i]) keep.push({ path, sha: shas[i], mode: r.mode });
     else upload.push({ path, data, sha: shas[i], mode: r?.mode || '100644' });
   });
-  log(`plan: ${upload.length} to upload, ${keep.length} unchanged`);
-  const deletions = mode === 'replace' ? [...remote.keys()].filter((p) => !files.has(p)).sort() : [];
-  return { base, branch, head: ref.object.sha, treeSha: tree.sha, mode, upload, keep, deletions,
+  for (const f of lfsCandidates) {
+    const pointer = lfsPointer(f.oid, f.size);
+    const pointerSha = await gitSha(pointer);
+    if (remote.get(f.path)?.sha !== pointerSha) lfsUpload.push(f);
+  }
+  log(`plan: ${upload.length} Git entries to upload, ${keep.length} unchanged, ${lfsCandidates.length} file(s) detected for Git LFS (${lfsUpload.length} new/changed LFS object(s))`);
+  const deletions = mode === 'replace' ? [...remote.keys()].filter((p) => !working.has(p)).sort() : [];
+  return { base, branch, head: ref.object.sha, treeSha: tree.sha, mode, upload, keep, deletions, lfsUpload, repoFullName: repo.full_name,
            changes: upload.length + deletions.length };
 }
 
@@ -78,6 +134,53 @@ const CONCURRENCY = 16;         // fallback path: small blobs in parallel
 
 const GQL = `mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid tree { oid } } } }`;
+
+/** Upload one LFS object using GitHub's standard Batch + Basic transfer API. */
+async function uploadLfsObject(gh, repoFullName, branch, username, file) {
+  const [owner, repo] = repoFullName.split('/');
+  if (!owner || !repo) throw new Error(`Invalid repository name for Git LFS: ${repoFullName}`);
+  const endpoint = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git/info/lfs/objects/batch`;
+  const credentials = btoa(`${username}:${gh.token}`);
+  const headers = {
+    Accept: 'application/vnd.git-lfs+json',
+    'Content-Type': 'application/vnd.git-lfs+json',
+    Authorization: `Basic ${credentials}`,
+  };
+  let batch;
+  try {
+    batch = await fetch(endpoint, {
+      method: 'POST', headers,
+      body: JSON.stringify({ operation: 'upload', transfers: ['basic'], hash_algo: 'sha256',
+        ref: { name: `refs/heads/${branch}` }, objects: [{ oid: file.oid, size: file.size }] }),
+    });
+  } catch (e) {
+    throw new Error(`Could not reach GitHub's Git LFS endpoint for “${file.path}”. The browser may have blocked the cross-origin request (CORS), or the network disconnected. ${e.message}`);
+  }
+  if (!batch.ok) {
+    const detail = await batch.text().catch(() => '');
+    throw new Error(`Git LFS negotiation failed (${batch.status}). ${detail.slice(0, 500) || batch.statusText}. Check token Contents: read/write and whether this repository supports Git LFS.`);
+  }
+  const response = await batch.json();
+  const object = response.objects?.[0];
+  if (!object) throw new Error(`Git LFS returned no upload result for “${file.path}”.`);
+  if (object.error) throw new Error(`Git LFS rejected “${file.path}” (${object.error.code || 'error'}): ${object.error.message || 'unknown error'}`);
+  if (!object.actions?.upload) return; // GitHub already has this content-addressed object.
+  const action = object.actions.upload;
+  let put;
+  try { put = await fetch(action.href, { method: 'PUT', headers: action.header || {}, body: new Blob([file.data]) }); }
+  catch (e) { throw new Error(`Could not transfer “${file.path}” to Git LFS storage. Check the connection and retry. ${e.message}`); }
+  if (!put.ok) {
+    const detail = await put.text().catch(() => '');
+    throw new Error(`Git LFS upload failed for “${file.path}” (${put.status}). ${detail.slice(0, 400) || put.statusText}`);
+  }
+  if (object.actions.verify) {
+    const verify = object.actions.verify;
+    const checked = await fetch(verify.href, { method: 'POST',
+      headers: { Accept: 'application/vnd.git-lfs+json', 'Content-Type': 'application/vnd.git-lfs+json', ...(verify.header || {}) },
+      body: JSON.stringify({ oid: file.oid, size: file.size }) });
+    if (!checked.ok) throw new Error(`Git LFS verification failed for “${file.path}” (${checked.status}).`);
+  }
+}
 
 export async function execute(gh, p, message, onProgress) {
   const total = p.upload.length;
@@ -92,6 +195,15 @@ export async function execute(gh, p, message, onProgress) {
   try { return await run(); } finally { clearInterval(watchdog); log(`execute finished after ${Math.round(performance.now() - t0)}ms`); }
 
   async function run() {
+    if (p.lfsUpload?.length) {
+      log(`Git LFS: uploading ${p.lfsUpload.length} large object(s) before committing pointers`);
+      const account = await gh.get('/user');
+      if (!account?.login) throw new Error('GitHub did not return the authenticated account name required for Git LFS.');
+      await pool(p.lfsUpload, 2, async (file) => {
+        await uploadLfsObject(gh, p.repoFullName, p.branch, account.login, file);
+        log(`Git LFS: uploaded ${file.path} (${(file.size / 1024 ** 2).toFixed(1)} MiB, sha256 ${file.oid.slice(0, 12)}…)`);
+      });
+    }
     const isBig = (f) => f.data.length > BIG || f.mode !== '100644';
     const big = p.upload.filter(isBig).sort((a, b) => b.data.length - a.data.length);   // biggest first
     const small = p.upload.filter((f) => !isBig(f));
