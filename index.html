@@ -192,8 +192,8 @@
     <dialog id="settings">
       <form method="dialog">
         <h2>Settings</h2>
-        <label for="token">GitHub personal access token</label>
-        <input id="token" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false" />
+        <label for="githubPat">GitHub personal access token</label>
+        <input id="githubPat" name="githubPat" type="text" placeholder="github_pat_…" autocomplete="off" autocapitalize="off" spellcheck="false" />
         <a class="hint" target="_blank" rel="noopener"
            href="https://github.com/settings/personal-access-tokens/new">Create a fine-grained token with “Contents: read and write”</a>
         <p class="hint-text">Saved in this browser only. It is sent to GitHub and nowhere else. Creating repos needs a token that is allowed to (a classic token with the “repo” scope works).</p>

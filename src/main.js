@@ -37,11 +37,11 @@ function ago(iso) {
 const dlg = $('#settings');
 const note = (msg, kind = '') => { const el = $('#settingsMsg'); el.textContent = msg; el.className = kind; };
 function openSettings(msg = '') {
-  $('#token').value = localStorage.getItem(KEY) || '';
+  $('#githubPat').value = localStorage.getItem(KEY) || '';
   $('#vtoken').value = localStorage.getItem(VK) || '';
   $('#vteam').value = localStorage.getItem(VT) || '';
   $('#sbtoken').value = localStorage.getItem(SK) || '';
-  note(msg); dlg.showModal(); $('#token').focus();
+  note(msg); dlg.showModal(); $('#githubPat').focus();
 }
 async function connect(token) {
   const gh = new GitHub(token);
@@ -57,9 +57,9 @@ function disconnect() {
 }
 $('#openSettings').onclick = () => openSettings();
 $('#addToken').onclick = () => openSettings();
-$('#token').onkeydown = (e) => e.key === 'Enter' && (e.preventDefault(), $('#saveToken').click());
+$('#githubPat').onkeydown = (e) => e.key === 'Enter' && (e.preventDefault(), $('#saveToken').click());
 $('#saveToken').onclick = async () => {
-  const token = $('#token').value.trim();
+  const token = $('#githubPat').value.trim();
   if (!token) return note('Paste a token first.', 'error');
   const btn = $('#saveToken'); btn.disabled = true; btn.textContent = 'Checking…';
   try {
@@ -82,7 +82,7 @@ $('#saveToken').onclick = async () => {
   finally { btn.disabled = false; btn.textContent = 'Save token'; }
 };
 $('#removeToken').onclick = () => {
-  localStorage.removeItem(KEY); $('#token').value = ''; disconnect(); note('Token removed.');
+  localStorage.removeItem(KEY); $('#githubPat').value = ''; disconnect(); note('Token removed.');
 };
 
 /* ---------- zip ---------- */
