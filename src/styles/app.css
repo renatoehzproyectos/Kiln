@@ -58,6 +58,9 @@ dialog label{color:var(--umber);font-size:.9rem}
 #settingsMsg.error{color:#a3321b;font-weight:500}
 #settings .actions{justify-content:space-between;align-items:center}
 #settings .actions .danger{margin-left:auto}
+#settings .patEntry{display:flex;gap:8px}
+#settings .patEntry input{flex:1;min-width:0}
+#settings .patEntry button{flex:none;padding:0 12px}
 dialog h2{font:700 1.4rem var(--serif);margin:0 0 12px}
 dialog{width:min(560px,92vw)}
 #delList{max-height:40vh;overflow:auto;margin:0 0 20px;padding:12px 12px 12px 32px;background:var(--paper);border-radius:10px;font:.85rem/1.6 ui-monospace,monospace;overflow-wrap:anywhere}

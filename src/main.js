@@ -58,6 +58,10 @@ function disconnect() {
 $('#openSettings').onclick = () => openSettings();
 $('#addToken').onclick = () => openSettings();
 $('#githubPat').onkeydown = (e) => e.key === 'Enter' && (e.preventDefault(), $('#saveToken').click());
+$('#patPrompt').onclick = () => {
+  const token = window.prompt('Paste or type your GitHub personal access token:');
+  if (token !== null) $('#githubPat').value = token.trim();
+};
 $('#saveToken').onclick = async () => {
   const token = $('#githubPat').value.trim();
   if (!token) return note('Paste a token first.', 'error');
